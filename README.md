@@ -65,8 +65,8 @@ omarchy plugin enable sush7nt.agents
 
 1. Open the Agents panel from your topbar.
 2. Your primary `agy` sign-in appears as **Gemini Main** with live 5-hour and weekly limits.
-3. Click **`+` → `Gemini`**, give the extra account a label (e.g., `Work` or `Spam`), and sign in inside the private browser window that opens.
-4. Click an account's name to rename it inline, click its star to switch the active Gemini account, click **`>_`** to launch `agy` on that account, or remove it from the panel.
+3. Click **`+` → `Gemini`** (or click **`>_`** on an auto-discovered `omp` row to upgrade it to `agy`), give the extra account a label (e.g., `Work` or `Spam`), and sign in inside the private browser window that opens.
+4. Click an account's name to rename it inline, click its star to switch the active Gemini account (new `agy` terminals automatically follow via `~/.local/state/omarchy/agent-accounts/bin/agy`), click **`>_`** to launch `agy` on that account, or remove it from the panel.
 
 ### Where state is stored
 

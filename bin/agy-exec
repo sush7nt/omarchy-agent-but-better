@@ -1,11 +1,13 @@
 #!/bin/bash
 # Launch Antigravity (agy) for a specific or active Gemini account.
+# Always uses `agy` — never launches another harness.
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REAL_HOME="${OMARCHY_REAL_HOME:-$HOME}"
 export PATH="$REAL_HOME/.local/bin:$PATH"
+AGY_BIN=$(type -aP agy 2>/dev/null | grep -vFm1 /omarchy/agent-accounts/bin/ || echo "agy")
 
 account=""
 make_kind=""
@@ -24,13 +26,13 @@ while (( $# > 0 )); do
   esac
 done
 
-# Auto-discovered omp/pi/opencode rows launch their own harness
-if [[ $account == omp-* ]]; then
-  exec omarchy-agent --agent omp
-elif [[ $account == pi-* ]]; then
-  exec omarchy-agent --agent pi
-elif [[ $account == opencode-* ]]; then
-  exec omarchy-agent --agent opencode
+# If invoked directly on an unmigrated omp/pi/opencode row, sign it into agy first.
+if [[ $account == omp-* || $account == pi-* || $account == opencode-* ]]; then
+  usage_file="${XDG_STATE_HOME:-$REAL_HOME/.local/state}/omarchy/agents/usage/agy.json"
+  label=$(jq -r --arg id "$account" '.accounts[]? | select(.id == $id) | .label // empty' "$usage_file" 2>/dev/null | head -1)
+  [[ -n $label ]] || { label="${account##*-}"; label="${label^}"; }
+  exec omarchy-launch-floating-terminal-with-presentation \
+    "$(printf '%q' "$SCRIPT_DIR/account-add") agy $(printf '%q' "$label") && exec $(printf '%q' "$SCRIPT_DIR/agy-exec")"
 fi
 
 # Switch active account if requested
@@ -41,11 +43,11 @@ fi
 acc_home=$("$SCRIPT_DIR/agy-accounts.py" active-home "$account" 2>/dev/null || true)
 
 if [[ -z $acc_home ]]; then
-  # Primary account: delegate straight to stock omarchy-agent / omarchy-agent-make
+  # Primary account: pin OMARCHY_AGENT_AGY_HOME="" so dispatcher stays on Main
   if [[ -n $make_kind ]]; then
-    exec omarchy-agent-make --agent agy "$make_kind"
+    exec env OMARCHY_AGENT_AGY_HOME="" omarchy-agent-make --agent agy "$make_kind"
   fi
-  exec omarchy-agent --agent agy
+  exec env OMARCHY_AGENT_AGY_HOME="" omarchy-agent --agent agy
 fi
 
 # Added isolated agy account
@@ -56,9 +58,21 @@ if [[ -z $label ]]; then
 fi
 title="◆ Antigravity${label:+ ($label)}"
 
+isolated_env=(
+  env
+  "OMARCHY_REAL_HOME=$REAL_HOME"
+  "OMARCHY_AGENT_AGY_HOME=$acc_home"
+  "HOME=$acc_home"
+  "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$REAL_HOME/.config}"
+  "XDG_DATA_HOME=${XDG_DATA_HOME:-$REAL_HOME/.local/share}"
+  "XDG_STATE_HOME=${XDG_STATE_HOME:-$REAL_HOME/.local/state}"
+  "XDG_CACHE_HOME=${XDG_CACHE_HOME:-$REAL_HOME/.cache}"
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"
+)
+
 if [[ -n $make_kind ]]; then
-  exec env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 omarchy-agent-make --agent agy "$make_kind"
+  exec "${isolated_env[@]}" omarchy-agent-make --agent agy "$make_kind"
 fi
 
 exec omarchy-launch-tui --app-id="org.omarchy.agy" --title="$title" \
-  env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy
+  "${isolated_env[@]}" "$AGY_BIN"

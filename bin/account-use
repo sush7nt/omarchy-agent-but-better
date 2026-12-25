@@ -16,6 +16,15 @@ result=$("$SCRIPT_DIR/agy-accounts.py" use "$target") || exit 1
 label=$(jq -r '.active.label // .active.id' <<<"$result")
 changed=$(jq -r '.changed // false' <<<"$result")
 
+# Ensure the agy PATH dispatcher is installed so new terminals follow the switch
+dispatch_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agent-accounts/bin"
+if [[ ! -x $dispatch_dir/agy && -x $SCRIPT_DIR/agy-dispatcher ]]; then
+  mkdir -p "$dispatch_dir"
+  cp "$SCRIPT_DIR/agy-dispatcher" "$dispatch_dir/.agy.new"
+  chmod +x "$dispatch_dir/.agy.new"
+  mv -f "$dispatch_dir/.agy.new" "$dispatch_dir/agy"
+fi
+
 if [[ $changed == "true" ]]; then
   omarchy-notification-send -g 󰚩 --image "$(omarchy-agent-logo agy)" \
     "$(omarchy-i18n agents.newSessionsUse "Gemini" "$label")" \

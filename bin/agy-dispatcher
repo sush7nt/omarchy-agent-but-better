@@ -1,0 +1,56 @@
+#!/bin/bash
+# PATH dispatcher for `agy` (installed at ~/.local/state/omarchy/agent-accounts/bin/agy).
+# Lets plain `agy` in any terminal follow whichever Gemini account is starred/active
+# in the topbar panel, while pinning running sessions via OMARCHY_AGENT_AGY_HOME.
+
+set -euo pipefail
+
+REAL_HOME="${OMARCHY_REAL_HOME:-$HOME}"
+DISPATCHERS="$REAL_HOME/.local/state/omarchy/agent-accounts/bin"
+REGISTRY="${XDG_STATE_HOME:-$REAL_HOME/.local/state}/omarchy/agents/accounts/agy.json"
+
+# Find the real `agy` binary past the dispatchers directory
+cli_path=""
+IFS=: read -r -a dirs <<<"$PATH"
+for dir in "${dirs[@]}"; do
+  [[ $dir == "$DISPATCHERS" ]] || cli_path+="${cli_path:+:}$dir"
+done
+if ! real_agy=$(PATH="$cli_path:$REAL_HOME/.local/bin" type -P agy 2>/dev/null); then
+  echo "agy: command not found" >&2
+  exit 127
+fi
+
+# Determine which account home to use:
+# 1. Explicit AGY_CLI_FORCE_FILE_TOKEN_STORAGE already set by caller -> pass through
+# 2. Running session pin OMARCHY_AGENT_AGY_HOME (may be "" for Main)
+# 3. Active account in agy.json registry (fast-path with jq, ~1ms)
+acc_home=""
+if [[ -n ${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-} ]]; then
+  exec "$real_agy" "$@"
+elif [[ -v OMARCHY_AGENT_AGY_HOME ]]; then
+  acc_home="$OMARCHY_AGENT_AGY_HOME"
+elif [[ -f $REGISTRY ]]; then
+  acc_home=$(jq -r '
+    (.active // "main") as $aid |
+    ((.accounts // []) | map(select(.id == $aid))[0]) as $act |
+    if $act != null and ($act.primary != true) and (($act.home // "") | length) > 0 then
+      $act.home
+    else
+      ""
+    end
+  ' "$REGISTRY" 2>/dev/null || true)
+fi
+
+export OMARCHY_REAL_HOME="$REAL_HOME"
+export OMARCHY_AGENT_AGY_HOME="$acc_home"
+
+if [[ -n $acc_home && -d $acc_home ]]; then
+  export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$REAL_HOME/.config}"
+  export XDG_DATA_HOME="${XDG_DATA_HOME:-$REAL_HOME/.local/share}"
+  export XDG_STATE_HOME="${XDG_STATE_HOME:-$REAL_HOME/.local/state}"
+  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$REAL_HOME/.cache}"
+  export HOME="$acc_home"
+  export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+fi
+
+exec "$real_agy" "$@"

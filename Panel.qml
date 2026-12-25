@@ -1335,6 +1335,12 @@ Panel {
   function runLine(line, kind) {
     if (!launches(line)) return
     if (line.providerId === "agy") {
+      // If this row came from another harness (e.g. omp) and hasn't been signed
+      // into agy yet, run the agy private-window sign-in so it launches in agy.
+      if (line.account && String(line.account.source || "agy") !== "agy") {
+        signInAgain(line, line.account)
+        return
+      }
       var agyCmd = [root.pluginBinDir + "/agy-exec"]
       if (line.account) agyCmd.push("--account", String(line.account.id))
       if (kind) agyCmd.push("--make", kind)

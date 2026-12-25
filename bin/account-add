@@ -7,6 +7,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REAL_HOME="${OMARCHY_REAL_HOME:-$HOME}"
 export PATH="$REAL_HOME/.local/bin:$PATH"
+AGY_BIN=$(type -aP agy 2>/dev/null | grep -vFm1 /omarchy/agent-accounts/bin/ || echo "agy")
 
 # Preserve original args in case we delegate to stock omarchy-agent-account-add
 orig_args=("$@")
@@ -137,8 +138,12 @@ if [[ -n $reauth ]]; then
   # An auto-discovered omp/pi/opencode row has no agy home yet; upgrade it into
   # a first-class added agy account in a private window.
   if [[ $reauth == omp-* || $reauth == pi-* || $reauth == opencode-* ]]; then
-    label="${reauth#*-}"
-    label="${label^}"
+    usage_file="${XDG_STATE_HOME:-$REAL_HOME/.local/state}/omarchy/agents/usage/agy.json"
+    label=$(jq -r --arg id "$reauth" '.accounts[]? | select(.id == $id) | .label // empty' "$usage_file" 2>/dev/null | head -1)
+    if [[ -z $label ]]; then
+      label="${reauth##*-}"
+      label="${label^}"
+    fi
     reauth=""
   fi
 fi
@@ -159,13 +164,13 @@ if [[ -n $reauth ]]; then
 
   if [[ $is_primary == "1" ]]; then
     say "$(omarchy-i18n agents.signInAgainBrowser "$name")"
-    agy logout </dev/null >/dev/null 2>&1 || true
-    interruptible agy login 2>&1 || fail "$(omarchy-i18n agents.signInFailed "$name")"
+    "$AGY_BIN" logout </dev/null >/dev/null 2>&1 || true
+    interruptible "$AGY_BIN" login 2>&1 || fail "$(omarchy-i18n agents.signInFailed "$name")"
   else
     say "$(omarchy-i18n agents.signInAgainPrivate)"
     make_private_browser_dir
-    env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy logout </dev/null >/dev/null 2>&1 || true
-    interruptible env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 PATH="$priv_dir:$PATH" BROWSER="$priv_dir/xdg-open" agy login 2>&1 \
+    env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 "$AGY_BIN" logout </dev/null >/dev/null 2>&1 || true
+    interruptible env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 PATH="$priv_dir:$PATH" BROWSER="$priv_dir/xdg-open" "$AGY_BIN" login 2>&1 \
       || fail "$(omarchy-i18n agents.signInFailed "$name")"
   fi
 
@@ -177,7 +182,7 @@ fi
 # First sign-in (primary)
 if ! "$SCRIPT_DIR/agy-accounts.py" primary-signed-in >/dev/null 2>&1; then
   say "$(omarchy-i18n agents.signInBrowser "$name")"
-  if interruptible agy login 2>&1 && "$SCRIPT_DIR/agy-accounts.py" primary-signed-in >/dev/null 2>&1; then
+  if interruptible "$AGY_BIN" login 2>&1 && "$SCRIPT_DIR/agy-accounts.py" primary-signed-in >/dev/null 2>&1; then
     default_if_unset "$harness"
     "$SCRIPT_DIR/usage-update" --force agy >/dev/null 2>&1 &
     finish "$(omarchy-i18n agents.signedIn "$name")" ready
@@ -206,7 +211,7 @@ fi
 home=$("$SCRIPT_DIR/agy-accounts.py" begin "$label") || fail "$(omarchy-i18n agents.homeFailed)"
 make_private_browser_dir
 
-interruptible env HOME="$home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 PATH="$priv_dir:$PATH" BROWSER="$priv_dir/xdg-open" agy login 2>&1
+interruptible env HOME="$home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 PATH="$priv_dir:$PATH" BROWSER="$priv_dir/xdg-open" "$AGY_BIN" login 2>&1
 login_status=$?
 if (( login_status != 0 )); then
   fail "$(omarchy-i18n agents.signInFailed "$name")"
@@ -219,6 +224,13 @@ if account=$("$SCRIPT_DIR/agy-accounts.py" register "$label" "$home" 2>&1); then
   acc_email=$(jq -r '.email // ""' <<<"$account")
   added="$acc_label"
   [[ -n $acc_email ]] && added="$acc_label ($acc_email)"
+  dispatch_dir="${XDG_STATE_HOME:-$REAL_HOME/.local/state}/omarchy/agent-accounts/bin"
+  if [[ -x $SCRIPT_DIR/agy-dispatcher ]]; then
+    mkdir -p "$dispatch_dir"
+    cp "$SCRIPT_DIR/agy-dispatcher" "$dispatch_dir/.agy.new"
+    chmod +x "$dispatch_dir/.agy.new"
+    mv -f "$dispatch_dir/.agy.new" "$dispatch_dir/agy"
+  fi
   "$SCRIPT_DIR/usage-update" --force agy >/dev/null 2>&1 &
   finish "$(omarchy-i18n agents.added "$added")" more "$acc_label" "$acc_id"
   exit 0

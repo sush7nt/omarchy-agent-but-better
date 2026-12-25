@@ -152,6 +152,21 @@ def keyring_lookup(username):
     return None
 
 
+def find_real_agy():
+  path_parts = [
+    os.environ.get("PATH", ""),
+    f"{Path.home()}/.local/bin",
+    f"{Path.home()}/.npm-global/bin",
+    f"{Path.home()}/.local/share/mise/shims",
+  ]
+  filtered = []
+  for part in path_parts:
+    for entry in part.split(os.pathsep):
+      if entry and "/omarchy/agent-accounts/bin" not in entry:
+        filtered.append(entry)
+  return shutil.which("agy", path=os.pathsep.join(filtered))
+
+
 def agy_status_check(agy_bin, home: Path | None = None):
   if not agy_bin:
     return False, ""
@@ -210,7 +225,7 @@ def agy_login(home: Path | None = None):
     access = str(token.get("access_token") or data.get("access_token") or "")
     refresh = str(token.get("refresh_token") or data.get("refresh_token") or "")
     if not email and (access or refresh):
-      _, email = agy_status_check(find_command("agy"), home)
+      _, email = agy_status_check(find_real_agy(), home)
     return {
       "source": "agy",
       "home": str(home) if home is not None else "",
@@ -223,7 +238,7 @@ def agy_login(home: Path | None = None):
     }
 
   # Fallback: ask `agy login --status` in case credentials live in a slot we don't know yet
-  agy_bin = find_command("agy")
+  agy_bin = find_real_agy()
   ok, status_email = agy_status_check(agy_bin, home)
   if ok:
     return {
@@ -589,7 +604,7 @@ def collect_agy_account(entry, home: Path | None, force: bool):
     result["live"] = True
     return result
 
-  agy_bin = find_command("agy")
+  agy_bin = find_real_agy()
   if agy_bin:
     limits, usage_tier, err_kind = agy_usage(agy_bin, home)
     if limits is not None:

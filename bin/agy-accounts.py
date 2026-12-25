@@ -91,7 +91,12 @@ def find_agy_bin() -> str | None:
     f"{REAL_HOME}/.npm-global/bin",
     f"{REAL_HOME}/.local/share/mise/shims",
   ]
-  return shutil.which("agy", path=os.pathsep.join(p for p in path_parts if p))
+  filtered = []
+  for part in path_parts:
+    for entry in part.split(os.pathsep):
+      if entry and "/omarchy/agent-accounts/bin" not in entry:
+        filtered.append(entry)
+  return shutil.which("agy", path=os.pathsep.join(filtered))
 
 
 def keyring_lookup(username: str) -> dict[str, Any] | None:
@@ -348,38 +353,34 @@ def prepare_isolated_home(home: Path, link_user_files: bool = False) -> None:
     except OSError:
       pass
 
-  # Share common top-level user directories/dotfiles (never .gemini)
-  shared_top = (
-    ".agents",
-    ".bashrc",
-    ".bash_profile",
-    ".profile",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".gitconfig",
-    ".config",
-    ".local",
-    ".cache",
-    ".ssh",
-    ".gnupg",
-    ".cargo",
-    ".rustup",
-    ".npm",
-    ".bun",
-    "Work",
-    "Projects",
-    "Documents",
-    "Downloads",
-  )
-  for name in shared_top:
-    src = REAL_HOME / name
-    dst = home / name
+  # Share non-state parts of ~/.local without creating a cycle into ~/.local/state
+  local_dir = home / ".local"
+  if local_dir.is_symlink():
+    local_dir.unlink()
+  local_dir.mkdir(parents=True, exist_ok=True)
+  for sub in ("bin", "share"):
+    src = REAL_HOME / ".local" / sub
+    dst = local_dir / sub
     if src.exists() and not dst.exists() and not dst.is_symlink():
       try:
         dst.symlink_to(src)
       except OSError:
         pass
+
+  # Share every other top-level user entry (never .gemini or .local)
+  try:
+    for entry in REAL_HOME.iterdir():
+      name = entry.name
+      if name in (".gemini", ".local"):
+        continue
+      dst = home / name
+      if not dst.exists() and not dst.is_symlink():
+        try:
+          dst.symlink_to(entry)
+        except OSError:
+          pass
+  except OSError:
+    pass
 
 
 def unique_id(reg: dict[str, Any], label: str, email: str) -> str:
