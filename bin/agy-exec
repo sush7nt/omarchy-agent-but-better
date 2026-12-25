@@ -1,0 +1,64 @@
+#!/bin/bash
+# Launch Antigravity (agy) for a specific or active Gemini account.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_HOME="${OMARCHY_REAL_HOME:-$HOME}"
+export PATH="$REAL_HOME/.local/bin:$PATH"
+
+account=""
+make_kind=""
+
+while (( $# > 0 )); do
+  case "$1" in
+  --account)
+    account="${2:-}"
+    shift 2
+    ;;
+  --make)
+    make_kind="${2:-}"
+    shift 2
+    ;;
+  *) shift ;;
+  esac
+done
+
+# Auto-discovered omp/pi/opencode rows launch their own harness
+if [[ $account == omp-* ]]; then
+  exec omarchy-agent --agent omp
+elif [[ $account == pi-* ]]; then
+  exec omarchy-agent --agent pi
+elif [[ $account == opencode-* ]]; then
+  exec omarchy-agent --agent opencode
+fi
+
+# Switch active account if requested
+if [[ -n $account ]]; then
+  "$SCRIPT_DIR/account-use" agy "$account" >/dev/null 2>&1 || true
+fi
+
+acc_home=$("$SCRIPT_DIR/agy-accounts.py" active-home "$account" 2>/dev/null || true)
+
+if [[ -z $acc_home ]]; then
+  # Primary account: delegate straight to stock omarchy-agent / omarchy-agent-make
+  if [[ -n $make_kind ]]; then
+    exec omarchy-agent-make --agent agy "$make_kind"
+  fi
+  exec omarchy-agent --agent agy
+fi
+
+# Added isolated agy account
+[[ $PWD == "$REAL_HOME" && -d $REAL_HOME/Work ]] && cd "$REAL_HOME/Work"
+label="$account"
+if [[ -z $label ]]; then
+  label=$("$SCRIPT_DIR/agy-accounts.py" homes 2>/dev/null | awk -F'\t' '$3 == "1" { print $6; exit }')
+fi
+title="◆ Antigravity${label:+ ($label)}"
+
+if [[ -n $make_kind ]]; then
+  exec env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 omarchy-agent-make --agent agy "$make_kind"
+fi
+
+exec omarchy-launch-tui --app-id="org.omarchy.agy" --title="$title" \
+  env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy

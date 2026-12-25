@@ -1,0 +1,22 @@
+#!/bin/bash
+# Local wrapper around omarchy-agent-account-rename with multi-account `agy` support.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+orig_args=("$@")
+
+if [[ ${1:-} != "agy" && ${1:-} != "gemini" ]]; then
+  exec /usr/bin/omarchy-agent-account-rename "${orig_args[@]}"
+fi
+
+shift
+account_id="${1:-}"
+new_label="${2:-}"
+if [[ -z $account_id || -z $new_label ]]; then
+  echo "Usage: account-rename agy <account> <label>" >&2
+  exit 1
+fi
+
+"$SCRIPT_DIR/agy-accounts.py" rename "$account_id" "$new_label" >/dev/null || exit 1
+"$SCRIPT_DIR/usage-update" --limits-only agy >/dev/null 2>&1 &

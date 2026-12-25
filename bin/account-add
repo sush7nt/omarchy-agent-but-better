@@ -1,0 +1,227 @@
+#!/bin/bash
+# Local wrapper around omarchy-agent-account-add with fixed unified `agy login`
+# and multi-account Gemini (`agy`) support via isolated homes + file token storage.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_HOME="${OMARCHY_REAL_HOME:-$HOME}"
+export PATH="$REAL_HOME/.local/bin:$PATH"
+
+# Preserve original args in case we delegate to stock omarchy-agent-account-add
+orig_args=("$@")
+
+check=false
+events=false
+reauth=""
+
+while [[ ${1:-} == --* ]]; do
+  case "$1" in
+  --check) check=true ;;
+  --events) events=true ;;
+  --reauth)
+    reauth="${2:-}"
+    shift
+    ;;
+  *) break ;;
+  esac
+  shift
+done
+
+if [[ $check == "true" ]]; then
+  agy_state="first"
+  if "$SCRIPT_DIR/agy-accounts.py" primary-signed-in >/dev/null 2>&1; then
+    agy_state="additional"
+  fi
+  /usr/bin/omarchy-agent-account-add --check | awk -v agy_state="$agy_state" '
+    $1 == "agy" { print "agy " agy_state; next }
+    { print }
+  '
+  exit 0
+fi
+
+provider_arg="${1:-}"
+if [[ $provider_arg != "agy" && $provider_arg != "gemini" ]]; then
+  exec /usr/bin/omarchy-agent-account-add "${orig_args[@]}"
+fi
+
+provider="agy"
+name="Gemini"
+app="Antigravity"
+harness="agy"
+label="${2:-}"
+
+say() {
+  if [[ $events == "true" ]]; then
+    printf '@@omarchy status %s\n' "$*"
+  else
+    echo "$*"
+  fi
+}
+
+fail() {
+  if [[ $events == "true" ]]; then
+    printf '@@omarchy error %s\n' "$1"
+    omarchy-notification-send -g 󰚩 --image "$(omarchy-agent-logo "$provider")" -u critical "$(omarchy-i18n agents.addFailed "$name")" "$1"
+  else
+    echo "$1" >&2
+  fi
+  exit 1
+}
+
+finish() {
+  omarchy-shell omarchy.agents showAgent "$provider" true >/dev/null 2>&1 || true
+  omarchy-agent-launcher "$harness" >/dev/null 2>&1 || true
+  if [[ $events == "true" ]]; then
+    printf '@@omarchy done %s\n' "$1"
+    if [[ ${2:-} == "ready" ]]; then
+      omarchy-notification-send --sticky -g 󰚩 --image "$(omarchy-agent-logo "$provider")" \
+        "$(omarchy-i18n agents.readyToCode "$app")" "$(omarchy-i18n agents.readyToCodeBody)" \
+        --exec omarchy-agent --agent "$harness" --app-id="org.omarchy.$harness"
+    elif [[ ${2:-} == "more" ]]; then
+      omarchy-notification-send --sticky -g 󰚩 --image "$(omarchy-agent-logo "$provider")" \
+        "$(omarchy-i18n agents.readyForMore "$app")" "$(omarchy-i18n agents.readyForMoreBody "$3")" \
+        --exec "$SCRIPT_DIR/agy-exec" --account "${4:-}"
+    elif [[ ${2:-} == "again" ]]; then
+      start=()
+      if [[ ${3:-} == "1" ]]; then
+        start=(--exec "$SCRIPT_DIR/agy-exec" --account "${4:-}")
+      fi
+      omarchy-notification-send --sticky -g 󰚩 --image "$(omarchy-agent-logo "$provider")" \
+        "$(omarchy-i18n agents.readyAgain "$app")" "$(omarchy-i18n agents.readyAgainBody)" "${start[@]}"
+    fi
+  else
+    echo
+    echo "$1"
+  fi
+}
+
+default_if_unset() {
+  if [[ -z $(omarchy-default-agent 2>/dev/null) ]]; then
+    mkdir -p "$REAL_HOME/.config/omarchy/defaults"
+    printf '%s\n' "$1" >"$REAL_HOME/.config/omarchy/defaults/agent"
+  fi
+}
+
+home=""
+priv_dir=""
+cleanup() {
+  [[ -n $priv_dir && -d $priv_dir ]] && rm -rf "$priv_dir"
+  [[ -n $home && -d $home && $home == */.pending/* ]] && rm -rf "$home"
+}
+trap cleanup EXIT
+trap 'pkill -TERM -P $$; exit 130' TERM INT
+
+interruptible() {
+  "$@" <&0 &
+  wait $!
+}
+
+make_private_browser_dir() {
+  priv_dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/omarchy-agy-browser.XXXXXX") || fail "$(omarchy-i18n agents.homeFailed)"
+  cat >"$priv_dir/xdg-open" <<EOF
+#!/bin/bash
+export HOME=$(printf '%q' "$REAL_HOME")
+exec omarchy-launch-browser --private "\$1"
+EOF
+  chmod +x "$priv_dir/xdg-open"
+}
+
+if ! omarchy-install-ai-cli --check "$harness" >/dev/null 2>&1; then
+  say "$(omarchy-i18n agents.installingCli "$name")"
+  omarchy-install-ai-cli "$harness" || fail "$(omarchy-i18n agents.installCliFailed "$name")"
+fi
+
+# Re-authenticating an existing Gemini account
+if [[ -n $reauth ]]; then
+  # An auto-discovered omp/pi/opencode row has no agy home yet; upgrade it into
+  # a first-class added agy account in a private window.
+  if [[ $reauth == omp-* || $reauth == pi-* || $reauth == opencode-* ]]; then
+    label="${reauth#*-}"
+    label="${label^}"
+    reauth=""
+  fi
+fi
+
+if [[ -n $reauth ]]; then
+  found=$("$SCRIPT_DIR/agy-accounts.py" homes | awk -F'\t' -v id="$reauth" '$1 == id || (id == ":primary" && $4 == "1")' | head -1)
+  if [[ -z $found && $reauth == ":primary" ]]; then
+    # Primary not yet in registry; treat as primary login
+    is_primary="1"
+    acc_id="main"
+    acc_home="$REAL_HOME"
+    is_active="1"
+  elif [[ -z $found ]]; then
+    fail "$(omarchy-i18n agents.noAccountNamed "$name" "$reauth")"
+  else
+    IFS=$'\t' read -r acc_id acc_home is_active is_primary _acc_email _acc_label <<<"$found"
+  fi
+
+  if [[ $is_primary == "1" ]]; then
+    say "$(omarchy-i18n agents.signInAgainBrowser "$name")"
+    agy logout </dev/null >/dev/null 2>&1 || true
+    interruptible agy login 2>&1 || fail "$(omarchy-i18n agents.signInFailed "$name")"
+  else
+    say "$(omarchy-i18n agents.signInAgainPrivate)"
+    make_private_browser_dir
+    env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy logout </dev/null >/dev/null 2>&1 || true
+    interruptible env HOME="$acc_home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 PATH="$priv_dir:$PATH" BROWSER="$priv_dir/xdg-open" agy login 2>&1 \
+      || fail "$(omarchy-i18n agents.signInFailed "$name")"
+  fi
+
+  "$SCRIPT_DIR/usage-update" --force agy >/dev/null 2>&1 &
+  finish "$(omarchy-i18n agents.signedInAgain "$name")" again "$is_active" "$acc_id"
+  exit 0
+fi
+
+# First sign-in (primary)
+if ! "$SCRIPT_DIR/agy-accounts.py" primary-signed-in >/dev/null 2>&1; then
+  say "$(omarchy-i18n agents.signInBrowser "$name")"
+  if interruptible agy login 2>&1 && "$SCRIPT_DIR/agy-accounts.py" primary-signed-in >/dev/null 2>&1; then
+    default_if_unset "$harness"
+    "$SCRIPT_DIR/usage-update" --force agy >/dev/null 2>&1 &
+    finish "$(omarchy-i18n agents.signedIn "$name")" ready
+    exit 0
+  else
+    fail "$(omarchy-i18n agents.signInFailed "$name")"
+  fi
+fi
+
+# Additional Gemini account (isolated HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
+if [[ -z $label && $events == "false" && -t 0 ]]; then
+  label=$(gum input --placeholder "Spam" --prompt "Name this $name account: ") || exit 130
+fi
+
+if [[ $events == "true" ]]; then
+  say "$(omarchy-i18n agents.signInPrivate)"
+else
+  cat <<EOF
+
+Sign in as the Google account you're adding in the private window that opens.
+If a private window was already open, close it first so Google doesn't reuse an existing session.
+
+EOF
+fi
+
+home=$("$SCRIPT_DIR/agy-accounts.py" begin "$label") || fail "$(omarchy-i18n agents.homeFailed)"
+make_private_browser_dir
+
+interruptible env HOME="$home" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 PATH="$priv_dir:$PATH" BROWSER="$priv_dir/xdg-open" agy login 2>&1
+login_status=$?
+if (( login_status != 0 )); then
+  fail "$(omarchy-i18n agents.signInFailed "$name")"
+fi
+
+if account=$("$SCRIPT_DIR/agy-accounts.py" register "$label" "$home" 2>&1); then
+  home=""
+  acc_id=$(jq -r '.id' <<<"$account")
+  acc_label=$(jq -r '.label' <<<"$account")
+  acc_email=$(jq -r '.email // ""' <<<"$account")
+  added="$acc_label"
+  [[ -n $acc_email ]] && added="$acc_label ($acc_email)"
+  "$SCRIPT_DIR/usage-update" --force agy >/dev/null 2>&1 &
+  finish "$(omarchy-i18n agents.added "$added")" more "$acc_label" "$acc_id"
+  exit 0
+else
+  fail "$account"
+fi

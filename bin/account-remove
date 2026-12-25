@@ -1,0 +1,36 @@
+#!/bin/bash
+# Local wrapper around omarchy-agent-account-remove with unified + multi-account `agy` support.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+orig_args=("$@")
+
+confirm=true
+explicit=false
+while [[ ${1:-} == "--yes" || ${1:-} == "--agent" ]]; do
+  [[ $1 == "--yes" ]] && confirm=false
+  [[ $1 == "--agent" ]] && explicit=true
+  shift
+done
+
+provider="${1:-}"
+if [[ $provider != "agy" && $provider != "gemini" ]]; then
+  exec /usr/bin/omarchy-agent-account-remove "${orig_args[@]}"
+fi
+
+account_id="${2:-primary}"
+if [[ $confirm == "true" && -t 0 ]] && ! gum confirm "Forget Gemini account '$account_id'?"; then
+  exit 130
+fi
+
+result=$("$SCRIPT_DIR/agy-accounts.py" remove "$account_id") || exit 1
+label=$(jq -r '.label // "Gemini"' <<<"$result")
+is_last=$(jq -r '.last // false' <<<"$result")
+
+if [[ $is_last == "true" ]]; then
+  omarchy-shell omarchy.agents showAgent agy false >/dev/null 2>&1 || true
+fi
+
+echo "Forgot $label."
+"$SCRIPT_DIR/usage-update" --limits-only agy >/dev/null 2>&1 &
