@@ -9,8 +9,8 @@ Local patched collector for sush7nt.agents:
 2. Supports multiple Gemini accounts:
    - Registered isolated `agy` accounts in ~/.local/state/omarchy/agents/accounts/agy.json
      (probed via `HOME=<home> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --no-server -p /usage ...`)
-   - Auto-discovered distinct-email harness accounts (omp, pi, opencode) that
-     aren't already covered by a registered `agy` account (deduplicated by email).
+   - Live quota is read exclusively through the official agy CLI.
+   - Local transcript statistics remain available for other harnesses.
 3. Emits `accounts: [...]` and `accountSwitch: { threshold }` whenever 2+ accounts
    are present, while keeping top-level limits/tierLabel/accountName synced to the
    active account.
@@ -28,8 +28,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,7 +37,6 @@ sys.path.insert(0, str(PLUGIN_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from collectors import (  # noqa: E402
-  HttpError,
   LimitsCache,
   Stats,
   account_entry,
@@ -47,11 +44,9 @@ from collectors import (  # noqa: E402
   cached_scan,
   canonical_roots,
   emit,
-  find_command,
   jwt_claims,
   now_ms,
   number,
-  open_json,
   opencode_db,
   pi_session_roots,
   read_json,
@@ -63,8 +58,6 @@ from collectors import (  # noqa: E402
 AGENT_ID = "agy"
 AGENT_NAME = "Gemini"
 AUTH_HELP = "Run `agy login` to sign in, or click + to add a Gemini account."
-SOURCE_NAMES = {"agy": "`agy`", "omp": "omp", "pi": "pi", "opencode": "opencode"}
-DEFAULT_CLOUD_CODE_URL = "https://daily-cloudcode-pa.googleapis.com"
 
 
 def app_root(home: Path | None = None) -> Path:
@@ -219,19 +212,14 @@ def agy_login(home: Path | None = None):
 
   if isinstance(data, dict):
     token = data.get("token") if isinstance(data.get("token"), dict) else {}
-    expires = parse_time(token.get("expiry") or data.get("expiry"))
     raw_tier = str(data.get("user_tier") or "").strip()
     email = str(data.get("id_token_email") or "") or email_of(data.get("id_token"))
-    access = str(token.get("access_token") or data.get("access_token") or "")
-    refresh = str(token.get("refresh_token") or data.get("refresh_token") or "")
-    if not email and (access or refresh):
+    signed_in = bool(token.get("access_token") or data.get("access_token") or token.get("refresh_token") or data.get("refresh_token"))
+    if not email and signed_in:
       _, email = agy_status_check(find_real_agy(), home)
     return {
       "source": "agy",
       "home": str(home) if home is not None else "",
-      "accessToken": access,
-      "expiresAt": expires.timestamp() if expires else 0,
-      "refresh": refresh,
       "authMethod": str(data.get("auth_method") or "consumer"),
       "email": email,
       "tier": normalize_tier_label(raw_tier) if raw_tier else "",
@@ -244,9 +232,6 @@ def agy_login(home: Path | None = None):
     return {
       "source": "agy",
       "home": str(home) if home is not None else "",
-      "accessToken": "",
-      "expiresAt": 0,
-      "refresh": "agy-managed",
       "authMethod": "consumer",
       "email": status_email,
       "tier": "",
@@ -254,75 +239,11 @@ def agy_login(home: Path | None = None):
   return None
 
 
-def harness_login(source, data):
-  if not isinstance(data, dict) or data.get("type", "oauth") != "oauth" or not isinstance(data.get("access"), str) or not data["access"]:
-    return None
-  expires = parse_time(data.get("expires"))
-  return {
-    "source": source,
-    "home": "",
-    "accessToken": data["access"],
-    "expiresAt": expires.timestamp() if expires else 0,
-    "refresh": str(data.get("refresh") or ""),
-    "authMethod": "consumer",
-    "email": str(data.get("email") or ""),
-    "tier": "",
-  }
-
-
-def omp_logins():
-  database = Path.home() / ".omp" / "agent" / "agent.db"
-  if not database.is_file():
-    return []
-  try:
-    conn = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
-    try:
-      rows = conn.execute(
-        "SELECT data FROM auth_credentials WHERE provider = 'google-antigravity' "
-        "AND credential_type = 'oauth' AND disabled_cause IS NULL"
-      ).fetchall()
-    finally:
-      conn.close()
-  except sqlite3.Error:
-    return []
-  out = []
-  for (data,) in rows:
-    try:
-      entry = harness_login("omp", json.loads(data))
-    except (TypeError, ValueError):
-      continue
-    if entry:
-      out.append(entry)
-  return out
-
-
-def pi_agent_dir():
-  return Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent"))
-
-
-def pi_logins():
-  auth = read_json(pi_agent_dir() / "auth.json")
-  entry = harness_login("pi", auth.get("google-antigravity")) if isinstance(auth, dict) else None
-  return [entry] if entry else []
-
-
-def opencode_logins():
-  config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-  if not (config_home / "opencode" / "antigravity-accounts.json").is_file():
-    return []
-  data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
-  auth = read_json(data_home / "opencode" / "auth.json")
-  entry = harness_login("opencode", auth.get("google")) if isinstance(auth, dict) else None
-  return [entry] if entry else []
-
-
 def limits_cache(entry):
-  identity = (entry or {}).get("email") or (entry or {}).get("refresh") or (entry or {}).get("accessToken") or (entry or {}).get("home")
-  return LimitsCache(AGENT_ID, identity) if identity else None
-
-
-def token_fresh(entry, now):
-  return bool(entry["accessToken"]) and (not entry["expiresAt"] or entry["expiresAt"] > now)
+  # Use only display metadata, never credential material. A new namespace
+  # avoids presenting a pre-fix direct-API response as a fresh CLI answer.
+  email = str((entry or {}).get("email") or "").strip().lower()
+  return LimitsCache(AGENT_ID, email, str(entry.get("home") or ""), kind="cli-limits") if email else None
 
 
 def reset_of(bucket):
@@ -348,12 +269,6 @@ def used(bucket):
   if not math.isfinite(remaining):
     return None
   return round(max(0.0, min(1.0, 1.0 - remaining)), 4)
-
-
-def project_body(data):
-  project = data.get("cloudaicompanionProject") if isinstance(data, dict) else None
-  project = project.get("id") if isinstance(project, dict) else project
-  return {"project": project.strip()} if isinstance(project, str) and project.strip() else {}
 
 
 def listed(data, key):
@@ -400,44 +315,6 @@ def extract_limits(data):
         title = f"{short} {'Weekly' if 'week' in str(bucket.get('window') or '').lower() else 'Session'}"
         limits.append({"label": title, "title": title, "percent": used(bucket), "resetsAt": reset_of(bucket)})
   return limits
-
-
-def extract_model_limits(data):
-  if not isinstance(data, dict) or "error" in data or not listed(data, "buckets"):
-    return None
-  best_pct = None
-  best_reset = None
-  for bucket in data.get("buckets") or []:
-    if not isinstance(bucket, dict):
-      continue
-    model = str(bucket.get("modelId") or bucket.get("model_id") or "").strip().lower()
-    if model.startswith("models/"):
-      model = model[7:]
-    if not model.startswith("gemini"):
-      continue
-    pct = used(bucket)
-    if pct is None:
-      continue
-    reset = parse_time(bucket.get("resetTime") or bucket.get("reset_time")) if pct > 0 else None
-    if best_pct is None or pct > best_pct or (
-      pct == best_pct and reset is not None and (best_reset is None or reset < best_reset)
-    ):
-      best_pct, best_reset = pct, reset
-  if best_pct is None:
-    return []
-  return [{"label": "Session (5-hour)", "title": "Session", "percent": best_pct, "resetsAt": best_reset.isoformat() if best_reset else ""}]
-
-
-def post(endpoint, token, body=None):
-  base = (os.environ.get("CLOUD_CODE_URL") or DEFAULT_CLOUD_CODE_URL).rstrip("/")
-  if not base.startswith("https://"):
-    base = DEFAULT_CLOUD_CODE_URL
-  request = urllib.request.Request(
-    f"{base}/v1internal:{endpoint}",
-    data=json.dumps(body or {}).encode(),
-    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "antigravity"},
-  )
-  return open_json(request, timeout=8)
 
 
 def agy_usage(agy_bin, home: Path | None = None):
@@ -502,59 +379,6 @@ def kept_tier(entry):
   return str(cache.data.get("tierLabel") or "") if cache else ""
 
 
-def lapsed_help(entry, kept):
-  name = SOURCE_NAMES[entry["source"]]
-  shown = " — showing the last known limits." if kept else "."
-  if entry["refresh"]:
-    return f"The Antigravity access token {name} keeps has lapsed{shown} Start {name} to refresh it; signing in again is not needed."
-  return f"The Antigravity sign-in {name} keeps expired{shown} Start {name} to sign in again."
-
-
-def refused_help(entry):
-  name = SOURCE_NAMES[entry["source"]]
-  return f"Google refused the Antigravity sign-in {name} keeps. Start {name} to sign in again."
-
-
-def omp_usage(omp):
-  try:
-    output = subprocess.run(
-      [omp, "usage", "--json", "--provider", "google-antigravity"],
-      stdin=subprocess.DEVNULL,
-      capture_output=True,
-      text=True,
-      timeout=20,
-      check=True,
-    ).stdout
-    reports = json.loads(output).get("reports")
-  except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-    return None
-  reports = [r for r in reports if isinstance(r, dict) and r.get("provider") == "google-antigravity"] if isinstance(reports, list) else []
-  if not reports or not listed(reports[0], "limits"):
-    return None
-  groups, seen = {}, set()
-  for limit in reports[0].get("limits") or []:
-    if not isinstance(limit, dict):
-      continue
-    window = limit.get("window") if isinstance(limit.get("window"), dict) else {}
-    amount = limit.get("amount") if isinstance(limit.get("amount"), dict) else {}
-    label = str(limit.get("label") or "")
-    key = (label, str(window.get("id")))
-    if key in seen:
-      continue
-    seen.add(key)
-    fraction = amount.get("usedFraction")
-    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
-      continue
-    groups.setdefault(label, []).append({
-      "window": str(window.get("id") or ""),
-      "remainingFraction": 1.0 - fraction,
-      "resetTime": window.get("resetsAt"),
-    })
-  metadata = reports[0].get("metadata") if isinstance(reports[0].get("metadata"), dict) else {}
-  quota = {"groups": [{"displayName": name, "buckets": buckets} for name, buckets in groups.items()]}
-  return quota, str(metadata.get("email") or "")
-
-
 def collect_agy_account(entry, home: Path | None, force: bool):
   """Collect live or cached limits for one agy account (primary or isolated)."""
   result = {
@@ -598,13 +422,13 @@ def collect_agy_account(entry, home: Path | None, force: bool):
     result.update(usageStatusText="Waiting for auth", authHelpText=AUTH_HELP)
     return result
 
+  agy_bin = find_real_agy()
   cache = limits_cache(entry)
-  if not force and cache and cache.fresh(force, allow_empty=True):
+  if agy_bin and not force and cache and cache.fresh(force, allow_empty=True):
     keep(entry)
     result["live"] = True
     return result
 
-  agy_bin = find_real_agy()
   if agy_bin:
     limits, usage_tier, err_kind = agy_usage(agy_bin, home)
     if limits is not None:
@@ -616,154 +440,18 @@ def collect_agy_account(entry, home: Path | None, force: bool):
         tier = "Cloud"
       return answered(refreshed, tier, limits)
     if err_kind == "auth":
-      result.update(usageStatusText="Sign-in expired", authHelpText=refused_help(entry))
+      result.update(usageStatusText="Sign-in expired", authHelpText="Run `agy login` for this account to sign in again.")
       return result
     if err_kind == "transport":
       result.update(authHelpText="Couldn't reach Google's quota service. Retrying shortly.", retryAdvised=True)
     else:
       result.update(authHelpText="Couldn't read usage from `agy`.")
-    if not result["limits"]:
-      result["usageStatusText"] = "Gemini limits unavailable"
+    result["usageStatusText"] = "Gemini limits unavailable"
     return result
-
-  # No `agy` binary on PATH: fallback to direct Cloud Code call if token is fresh
-  now = time.time()
-  if token_fresh(entry, now):
-    try:
-      assist = post("loadCodeAssist", entry["accessToken"])
-      tier = extract_tier(assist) or entry.get("tier") or kept_tier(entry)
-      body = project_body(assist)
-      limits = extract_limits(post("retrieveUserQuotaSummary", entry["accessToken"], body))
-      if limits is None:
-        raise HttpError()
-      if not any(limit.get("title") in ("Session", "Weekly") for limit in limits):
-        try:
-          fallback = extract_model_limits(post("retrieveUserQuota", entry["accessToken"], body))
-        except HttpError as error:
-          if error.status in (400, 404):
-            fallback = []
-          else:
-            raise
-        if fallback is None:
-          raise HttpError()
-        limits = fallback + limits
-      return answered(entry, tier, limits)
-    except HttpError as error:
-      if error.status in (401, 403):
-        result.update(usageStatusText="Sign-in expired", authHelpText=refused_help(entry))
-      elif error.transport:
-        result.update(authHelpText="Couldn't reach Google's quota service. Retrying shortly.", retryAdvised=True)
-      else:
-        result.update(authHelpText=f"Google's quota service answered with status {error.status}." if error.status else "Google's quota service sent an unreadable answer.")
-      if not result["limits"] and not result["usageStatusText"]:
-        result["usageStatusText"] = "Gemini limits unavailable"
-      return result
 
   result.update(
-    usageStatusText="Limits paused" if entry.get("refresh") else "Sign-in expired",
-    authHelpText=lapsed_help(entry, result["limits"]),
-  )
-  return result
-
-
-def collect_harness_account(entry, force: bool):
-  """Collect live or cached limits for one omp/pi/opencode account."""
-  result = {
-    "limits": [],
-    "tierLabel": "",
-    "accountName": "",
-    "usageStatusText": "",
-    "authHelpText": "",
-    "live": False,
-    "fetchedAtMs": 0,
-    "retryAdvised": False,
-  }
-  now = time.time()
-
-  def keep(item):
-    cache = limits_cache(item) if item else None
-    account_name = str((item or {}).get("email") or "")
-    if cache:
-      result.update(
-        limits=cache.limits,
-        tierLabel=str(cache.data.get("tierLabel") or ""),
-        accountName=account_name,
-        fetchedAtMs=cache.fetched_at,
-      )
-    else:
-      result.update(limits=[], tierLabel="", accountName=account_name, fetchedAtMs=0)
-
-  def answered(item, tier, limits):
-    cache = limits_cache(item)
-    fetched = cache.save(limits, tierLabel=tier) if cache else now_ms()
-    result.update(
-      limits=limits,
-      tierLabel=tier,
-      accountName=str((item or {}).get("email") or ""),
-      live=True,
-      fetchedAtMs=fetched,
-    )
-    return result
-
-  keep(entry)
-  cache = limits_cache(entry)
-  if not force and cache and cache.fresh(force, allow_empty=True):
-    result["live"] = True
-    return result
-
-  if token_fresh(entry, now):
-    try:
-      assist = post("loadCodeAssist", entry["accessToken"])
-      tier = extract_tier(assist) or kept_tier(entry)
-      body = project_body(assist)
-      limits = extract_limits(post("retrieveUserQuotaSummary", entry["accessToken"], body))
-      if limits is None:
-        raise HttpError()
-      if not any(limit.get("title") in ("Session", "Weekly") for limit in limits):
-        try:
-          fallback = extract_model_limits(post("retrieveUserQuota", entry["accessToken"], body))
-        except HttpError as error:
-          if error.status in (400, 404):
-            fallback = []
-          else:
-            raise
-        if fallback is None:
-          raise HttpError()
-        limits = fallback + limits
-      return answered(entry, tier, limits)
-    except HttpError as error:
-      if error.status in (401, 403):
-        result.update(usageStatusText="Sign-in expired", authHelpText=refused_help(entry))
-        return result
-      if error.transport:
-        result.update(authHelpText="Couldn't reach Google's quota service. Retrying shortly.", retryAdvised=True)
-      else:
-        result.update(authHelpText=f"Google's quota service answered with status {error.status}." if error.status else "Google's quota service sent an unreadable answer.")
-      if not result["limits"]:
-        result["usageStatusText"] = "Gemini limits unavailable"
-      return result
-
-  if entry["source"] == "omp":
-    omp = shutil.which("omp")
-    if omp:
-      ans = omp_usage(omp)
-      if ans:
-        quota, email = ans
-        if not email or email.lower() == entry["email"].lower():
-          renewed = next((e for e in omp_logins() if e["email"].lower() == (email or entry["email"]).lower()), entry)
-          tier = ""
-          if token_fresh(renewed, time.time()):
-            try:
-              tier = extract_tier(post("loadCodeAssist", renewed["accessToken"]))
-            except HttpError:
-              pass
-          limits = extract_limits(quota)
-          if limits is not None:
-            return answered(renewed, tier or kept_tier(renewed), limits)
-
-  result.update(
-    usageStatusText="Limits paused" if entry.get("refresh") else "Sign-in expired",
-    authHelpText=lapsed_help(entry, result["limits"]),
+    usageStatusText="Gemini limits unavailable",
+    authHelpText="Install the official Antigravity CLI (`agy`) to retrieve limits.",
   )
   return result
 
@@ -960,25 +648,9 @@ def load_agy_registry():
   }
 
 
-def slug_id(text: str) -> str:
-  return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "account"
-
-
-def default_harness_label(entry: dict) -> str:
-  email = str(entry.get("email") or "")
-  if "@" in email:
-    local = email.split("@", 1)[0]
-    if "." in local:
-      return local.rsplit(".", 1)[-1].capitalize()
-    return local
-  return entry["source"].upper()
-
-
 def build_accounts(reg: dict, force: bool):
-  """Probe all registered agy accounts plus distinct-email harness accounts."""
+  """Probe registered official agy accounts only."""
   active_id = reg["active"]
-  ignored = reg["ignoredEmails"]
-  overrides = reg["labelOverrides"]
 
   # Registered agy accounts (always include primary if signed in or registered)
   reg_accounts = list(reg["accounts"])
@@ -994,19 +666,16 @@ def build_accounts(reg: dict, force: bool):
     })
 
   results = []
-  seen_emails = set()
 
   for acc in reg_accounts:
     is_primary = bool(acc.get("primary"))
     home = None if is_primary else (Path(acc["home"]) if acc.get("home") else None)
     login_entry = primary_login if is_primary else agy_login(home)
     if is_primary and not login_entry and len(reg_accounts) == 1:
-      # Primary not signed in and no added accounts -> check harness logins below
+      # No signed-in primary and no added accounts.
       continue
     limits_info = collect_agy_account(login_entry, home, force)
     email = str(limits_info.get("accountName") or (login_entry or {}).get("email") or acc.get("email") or "")
-    if email:
-      seen_emails.add(email.lower())
     acc_meta = dict(acc)
     acc_meta["email"] = email
     acc_meta["active"] = acc["id"] == active_id
@@ -1016,34 +685,6 @@ def build_accounts(reg: dict, force: bool):
       limits_info.get("tierLabel") or str(acc.get("plan") or ""),
       email=email,
       source="agy",
-    )
-    results.append((entry, limits_info))
-
-  # Append any distinct-email harness accounts (omp, pi, opencode) not covered by agy
-  for h_entry in omp_logins() + pi_logins() + opencode_logins():
-    h_email = str(h_entry.get("email") or "").strip()
-    if h_email and (h_email.lower() in seen_emails or h_email.lower() in ignored):
-      continue
-    h_id = f"{h_entry['source']}-{slug_id(h_email.split('@')[0] if '@' in h_email else h_entry['source'])}"
-    if any(r[0]["id"] == h_id for r in results):
-      continue
-    if h_email:
-      seen_emails.add(h_email.lower())
-    limits_info = collect_harness_account(h_entry, force)
-    label = str(overrides.get(h_id) or default_harness_label(h_entry))
-    acc_meta = {
-      "id": h_id,
-      "label": label,
-      "email": h_email,
-      "primary": len(results) == 0,
-      "active": (h_id == active_id) or (len(results) == 0),
-    }
-    entry = account_entry(
-      acc_meta,
-      limits_info,
-      limits_info.get("tierLabel") or "",
-      email=h_email,
-      source=h_entry["source"],
     )
     results.append((entry, limits_info))
 

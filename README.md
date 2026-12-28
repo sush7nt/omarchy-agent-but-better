@@ -11,7 +11,8 @@ A drop-in local replacement (`sush7nt.agents`) for Omarchy's built-in `omarchy.a
    - Uses `agy login` instead of legacy `agy acp --login` (which immediately aborts on unified sessions with `unified Google session is active; run 'agy login' to sign in again`).
 3. **Multi-account Gemini (`agy`) support** ([bin/agy-accounts.py](bin/agy-accounts.py), [bin/usage-agy](bin/usage-agy), [bin/account-add](bin/account-add), [Panel.qml](Panel.qml))
    - Adds additional Gemini accounts right from **`+` → `Gemini`** in a private browser window using isolated homes under `~/.local/state/omarchy/agents/accounts/agy/<id>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, keeping your primary OS keyring and `$HOME` untouched.
-   - Automatically surfaces distinct-email Antigravity sign-ins from `omp`, `pi`, or `opencode` beside your main `agy` account, and deduplicates by email once signed into `agy` natively.
+   - Reads live quota only through the official `agy -p /usage` interface. Accounts signed in only through `omp`, `pi`, or `opencode` must be added through **`+` → `Gemini`** for live quotas; supported local transcript statistics are still counted.
+   - If the CLI is unavailable, the widget reports that limits are unavailable (or shows the last CLI result as stale); no direct quota API fallback is used.
    - Supports per-account live 5-hour/weekly usage meters, in-place renaming, starring/switching, re-authentication, launching (`bin/agy-exec`), and forgetting (`bin/account-remove`).
    - All other providers (`claude`, `codex`, `copilot`, `cursor`, `opencode`, etc.) delegate directly to stock Omarchy collectors and account scripts.
 
@@ -65,7 +66,7 @@ omarchy plugin enable sush7nt.agents
 
 1. Open the Agents panel from your topbar.
 2. Your primary `agy` sign-in appears as **Gemini Main** with live 5-hour and weekly limits.
-3. Click **`+` → `Gemini`** (or click **`>_`** on an auto-discovered `omp` row to upgrade it to `agy`), give the extra account a label (e.g., `Work` or `Spam`), and sign in inside the private browser window that opens.
+3. Click **`+` → `Gemini`**, give the extra account a label (e.g., `Work` or `Spam`), and sign in inside the private browser window that opens.
 4. Click an account's name to rename it inline, click its star to switch the active Gemini account (new `agy` terminals automatically follow via `~/.local/state/omarchy/agent-accounts/bin/agy`), click **`>_`** to launch `agy` on that account, or remove it from the panel.
 
 ### Where state is stored
